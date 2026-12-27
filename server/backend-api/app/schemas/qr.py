@@ -6,19 +6,9 @@ auto-generate OpenAPI docs for the new endpoints.
 """
 
 from pydantic import BaseModel, Field
-from typing import Optional
 
 
 # ── Request Bodies ──────────────────────────────────────────────
-
-
-class QRGenerateRequest(BaseModel):
-    """Teacher requests a fresh QR token for a specific course."""
-
-    course_id: str = Field(
-        ...,
-        description="The course / subject ObjectId the QR grants access to",
-    )
 
 
 class LocationPayload(BaseModel):
@@ -28,21 +18,17 @@ class LocationPayload(BaseModel):
     lng: float = Field(..., ge=-180, le=180)
 
 
-class QRMarkAttendanceRequest(BaseModel):
-    """Student scans a QR and submits this body to mark attendance."""
+class QRSessionRequest(BaseModel):
+    course_id: str
+    location: LocationPayload | None = None
 
-    qr_token: str = Field(
-        ...,
-        description="The JWT token embedded in the QR code",
-    )
-    student_id: str = Field(
-        ...,
-        description="The student's user ID",
-    )
-    location: Optional[LocationPayload] = Field(
-        None,
-        description="Device GPS coordinates (optional)",
-    )
+
+class QRMarkAttendanceRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+    qr_token: str = Field(min_length=1, max_length=4096)
+    student_id: str | None = None
+    location: LocationPayload
+    webauthn_credential: dict | None = None
 
 
 # ── Response Bodies ─────────────────────────────────────────────
@@ -65,6 +51,8 @@ class QRMarkAttendanceResponse(BaseModel):
     """Returned on successful attendance marking."""
 
     success: bool = True
+    proxy_suspected: bool = False
+    distance: float
     message: str = "Attendance marked successfully"
     attendance_id: str = Field(
         ...,

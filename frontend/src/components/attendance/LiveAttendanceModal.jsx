@@ -1,9 +1,9 @@
 import React, { useEffect, useState } from "react";
+import api from "../../api/axiosClient";
 import socket from "../../socket";
 import RotatingQR from "./RotatingQR";
 import { 
   X, 
-  Minimize2, 
   Info,
   ShieldCheck,
   StopCircle,
@@ -45,13 +45,15 @@ const formatTimeAgo = (timestamp) => {
 export default function LiveAttendanceModal({ sessionId, subjectId, onClose, subjectName = "Attendance Session", initialLocation = null }) {
   const [scannedStudents, setScannedStudents] = useState([]);
   const [allStudents, setAllStudents] = useState([]);
-  const [teacherLocation, setTeacherLocation] = useState(initialLocation);
+  const teacherLocation = initialLocation;
   const [activeTab, setActiveTab] = useState("Present");
   const isMounted = React.useRef(true);
 
-  // Timer state for QR refresh
-  const [timeLeft, setTimeLeft] = useState(60);
-  const [qrToken, setQrToken] = useState("");
+  const [code, setCode] = useState(null);
+  const [qrError, setQrError] = useState("");
+  const [stopped, setStopped] = useState(false);
+  const qrToken = !stopped && code?.session === sessionId ? code.token : "";
+  const timeLeft = qrToken ? code.remaining : 0;
 
   // Fetch all enrolled students
   useEffect(() => {
@@ -70,71 +72,63 @@ export default function LiveAttendanceModal({ sessionId, subjectId, onClose, sub
     }
   }, [subjectId]);
 
-  // If no initialLocation provided, try to get it again on mount (fallback)
   useEffect(() => {
-    isMounted.current = true;
-    if (!teacherLocation && navigator.geolocation) {
-      navigator.geolocation.getCurrentPosition(
-        (position) => {
-          if (isMounted.current) {
-            setTeacherLocation({
-              latitude: position.coords.latitude,
-              longitude: position.coords.longitude
-            });
-          }
-        },
-        (error) => {
-            console.error("Error getting location:", error);
-        },
-        { enableHighAccuracy: true, timeout: 20000, maximumAge: 10000 }
-      );
-    }
-    return () => { isMounted.current = false; };
-  }, [teacherLocation]);
+    if (stopped) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    let timer;
 
-  // Generate QR Token
-  useEffect(() => {
-    const generateToken = () => {
-      const data = {
-        subjectId,
-        sessionId,
-        date: new Date().toISOString(),
-        token: `${sessionId}-${Date.now()}` // Unique token
-      };
-      setQrToken(JSON.stringify(data));
-    };
-
-    generateToken(); // Initial token
-
-    const timer = setInterval(() => {
-      setTimeLeft((prev) => {
-        if (prev <= 1) {
-          generateToken();
-          return 60;
+    async function refresh() {
+      setCode(null);
+      const requested = Date.now();
+      try {
+        const { data } = await api.get("/qr/generate", {
+          params: { course_id: subjectId, session_id: sessionId },
+          signal,
+        });
+        if (signal.aborted) return;
+        const ttl = data.expires_in_seconds;
+        // Include request latency and the server's whole-second JWT rounding.
+        const deadline = requested + Math.max(1, ttl - 1) * 1000;
+        if (!Number.isInteger(ttl) || ttl < 1 || !data.qr_token || Date.now() >= deadline) {
+          throw new Error("No fresh QR available");
         }
-        return prev - 1;
-      });
-    }, 1000);
-
-    return () => clearInterval(timer);
-  }, [sessionId, subjectId]);
-
-
+        setQrError("");
+        function tick() {
+          const remaining = Math.ceil((deadline - Date.now()) / 1000);
+          if (remaining <= 0) return refresh();
+          setCode({ session: sessionId, token: data.qr_token, remaining, ttl });
+          timer = setTimeout(tick, Math.min(1000, deadline - Date.now()));
+        }
+        tick();
+      } catch (error) {
+        if (signal.aborted) return;
+        if (error.response?.status === 403) {
+          setQrError("Session inactive. Close and start again.");
+          return;
+        }
+        setQrError("QR unavailable. Retrying…");
+        timer = setTimeout(refresh, 3000);
+      }
+    }
+    refresh();
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+    };
+  }, [sessionId, subjectId, stopped]);
 
   // Socket connection
   useEffect(() => {
     const onConnect = () => {
-      const payload = { sessionId, subjectId };
-      if (teacherLocation) {
-          payload.latitude = teacherLocation.latitude;
-          payload.longitude = teacherLocation.longitude;
-      }
+      const payload = { sessionId, subjectId, token: localStorage.getItem("token") };
       socket.emit("join_session", payload);
     };
 
     const onStudentScanned = (data) => {
+      if (data.sessionId !== sessionId || !data.student?.id) return;
       setScannedStudents((prev) => {
-        if (prev.some(s => s.student.roll === data.student.roll)) return prev;
+        if (prev.some(s => s.student.id === data.student.id)) return prev;
         return [data, ...prev];
       });
     };
@@ -160,23 +154,26 @@ export default function LiveAttendanceModal({ sessionId, subjectId, onClose, sub
       socket.off("student_scanned", onStudentScanned);
       window.removeEventListener('beforeunload', handleBeforeUnload);
     };
-  }, [sessionId, subjectId, teacherLocation]);
+  }, [sessionId, subjectId]);
+
+  const stop = async () => {
+    setStopped(true);
+    await api.delete(`/qr/sessions/${sessionId}`, { params: { course_id: subjectId } });
+    if (socket.connected) socket.emit("end_session", { sessionId });
+  };
 
   const handleStopAndSave = async () => {
-    if (socket.connected) {
-        socket.emit("end_session", { sessionId });
-    }
-    
     const toastId = toast.loading("Saving attendance data...");
     
     try {
+        await stop();
         // Calculate present and absent students
         const presentStudents = [];
         const absentStudents = [];
 
         allStudents.forEach((student) => {
             const studentId = student.student_id || student.id;
-            const scan = scannedStudents.find(s => s.student.roll === student.roll || s.student.id === studentId);
+            const scan = scannedStudents.find(s => s.student.id === studentId);
             let isProxy = false;
 
             if (scan) {
@@ -205,7 +202,6 @@ export default function LiveAttendanceModal({ sessionId, subjectId, onClose, sub
         });
 
         // Call API to confirm attendance
-        const api = (await import("../../api/axiosClient")).default;
         await api.post("/attendance/confirm", {
             subject_id: subjectId,
             present_students: presentStudents,
@@ -222,12 +218,14 @@ export default function LiveAttendanceModal({ sessionId, subjectId, onClose, sub
     }
   };
   
-  const handleMinimize = () => {
-    // TODO: Implement true minimize (keep socket alive in background)
-    // For now, we will just toast and close, but in full app this should dock.
-    toast("Minimizing session...", { icon: 'ℹ️' });
-    onClose(); 
-  }
+  const closeSession = async () => {
+    try {
+      await stop();
+      onClose();
+    } catch {
+      toast.error("Could not stop the session. Please retry.");
+    }
+  };
 
   return (
     <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 backdrop-blur-sm p-0 md:p-4 animate-in fade-in duration-200 font-sans">
@@ -249,7 +247,7 @@ export default function LiveAttendanceModal({ sessionId, subjectId, onClose, sub
             </div>
           </div>
           <button 
-            onClick={onClose}
+            onClick={closeSession}
             className="p-1.5 hover:bg-[var(--bg-secondary)] rounded-full text-[var(--text-body)]/60 hover:text-[var(--text-body)] transition-colors"
           >
             <X size={20} />
@@ -287,7 +285,7 @@ export default function LiveAttendanceModal({ sessionId, subjectId, onClose, sub
                                 className="stroke-[var(--primary)] fill-none transition-all duration-1000 ease-linear shadow-[0_0_10px_rgba(var(--primary),0.5)]" 
                                 strokeWidth="4"
                                 strokeDasharray="904.78" // 2 * PI * 144
-                                strokeDashoffset={904.78 - (904.78 * timeLeft) / 5}
+                                strokeDashoffset={904.78 - (904.78 * timeLeft) / (code?.ttl || 1)}
                                 strokeLinecap="round"
                             />
                          </svg>
@@ -295,15 +293,15 @@ export default function LiveAttendanceModal({ sessionId, subjectId, onClose, sub
                     
                     {/* White Card Container */}
                     <div className="relative p-6 bg-[var(--bg-card)] rounded-2xl shadow-xl shadow-[var(--primary)]/20 border border-[var(--bg-card)] z-10">
-                        <RotatingQR 
+                        {!stopped && !qrError && <RotatingQR
                            token={qrToken} 
                            onClose={() => {}} 
-                           compact={true} 
-                        />
+                           compact={true}
+                        />}
                     </div>
                 </div>
                 {/* Timer Text */}
-                <p className="text-[var(--warning)] font-bold text-xs mt-6 relative z-10">Code refreshes in: {timeLeft.toString().padStart(2, '0')}s</p>
+                <p className="text-[var(--warning)] font-bold text-xs mt-6 relative z-10">{stopped ? "QR stopped" : qrError || (qrToken ? `Code refreshes in ${timeLeft}s` : "Refreshing…")}</p>
             </div>
 
             <div className="mt-auto flex items-end justify-between text-xs text-[var(--text-body)] relative z-10 w-full mb-1">
@@ -313,7 +311,7 @@ export default function LiveAttendanceModal({ sessionId, subjectId, onClose, sub
                     </div>
                     <p className="leading-tight text-[var(--text-body)] font-medium">Ask students to scan from the Student app</p>
                 </div>
-                <span className="opacity-40 font-bold text-[10px]">Auto-rotate every 60s</span>
+                <span className="opacity-40 font-bold text-[10px]">Auto-refresh</span>
             </div>
             
             {/* Decorative background blur */}
@@ -360,7 +358,7 @@ export default function LiveAttendanceModal({ sessionId, subjectId, onClose, sub
                      ) : (
                         allStudents.map((student) => {
                             const studentId = student.student_id || student.id;
-                            const scan = scannedStudents.find(s => s.student.roll === student.roll || s.student.id === studentId);
+                            const scan = scannedStudents.find(s => s.student.id === studentId);
                             const isPresent = !!scan;
                             let isProxy = false;
 
@@ -511,12 +509,6 @@ export default function LiveAttendanceModal({ sessionId, subjectId, onClose, sub
                  <p className="text-xs text-[var(--text-body)] font-medium">Students who haven&apos;t scanned will remain marked absent until updated manually.</p>
             </div>
             <div className="flex gap-3 w-full sm:w-auto">
-                <button 
-                    onClick={handleMinimize}
-                    className="flex-1 sm:flex-none justify-center px-4 py-2 rounded-lg bg-[var(--bg-secondary)] text-[var(--text-body)] font-bold hover:opacity-80 transition flex items-center gap-2 text-sm"
-                >
-                    <Minimize2 size={16} /> Minimize
-                </button>
                 <button 
                     onClick={handleStopAndSave}
                     className="flex-1 sm:flex-none justify-center px-5 py-2 rounded-lg bg-[var(--danger)] text-white font-bold hover:opacity-90 transition shadow-lg shadow-[var(--danger)]/20 flex items-center gap-2 text-sm"

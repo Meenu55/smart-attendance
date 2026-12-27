@@ -36,7 +36,7 @@ export default function MarkAttendance() {
   const webcamRef = useRef(null);
   
   const [activeTab, setActiveTab] = useState("Present");
-  const [mlStatus, setMlStatus] = useState("checking");
+  const [mlStatus, setMlStatus] = useState(() => socket.connected ? "ready" : "checking");
 
   const [subjects, setSubjects] = useState([]);
   const [selectedSubject, setSelectedSubject] = useState(null);
@@ -58,7 +58,6 @@ export default function MarkAttendance() {
   // const [_currentCoords, setCurrentCoords] = useState(null);
 
   const [showQRModal, setShowQRModal] = useState(false);
-  const [sessionId, setSessionId] = useState(null);
   
   const videoConstraints = {
     width: 1280,
@@ -181,7 +180,8 @@ export default function MarkAttendance() {
       );
     }
 
-    switch (mlStatus) {
+    const missingToken = selectedSubject && !attendanceSubmitted && !localStorage.getItem("token");
+    switch (missingToken ? "checking" : mlStatus) {
       case "ready":
         return (
           <span className="px-2.5 py-0.5 bg-[var(--success)]/10 text-[var(--success)] text-xs font-bold uppercase rounded-full flex items-center gap-1.5">
@@ -247,7 +247,6 @@ export default function MarkAttendance() {
 
     if (!token) {
       console.warn("Socket Connect: No token found in localStorage");
-      setMlStatus("checking");
       api.get('/auth/me').catch(e => console.error("Auth check failed", e));
       return;
     }
@@ -310,9 +309,7 @@ export default function MarkAttendance() {
     socket.on("ml_error", onMlError);
     socket.on("frame_skipped", onFrameSkipped);
 
-    if (socket.connected) {
-      setMlStatus("ready");
-    } else {
+    if (!socket.connected) {
       socket.connect();
     }
 
@@ -439,7 +436,6 @@ export default function MarkAttendance() {
                   alert(t('mark_attendance.alerts.select_subject_first'));
                   return;
                 }
-                setSessionId(`${selectedSubject}-${Date.now()}`);
                 setShowQRModal(true);
               }}
               disabled={!selectedSubject}
@@ -463,7 +459,6 @@ export default function MarkAttendance() {
         {/* QR Code Modal */}
         {showQRModal && selectedSubject && (
           <StartAttendanceModal 
-            sessionId={sessionId}
             subjectId={selectedSubject}
             onClose={() => setShowQRModal(false)} 
           />

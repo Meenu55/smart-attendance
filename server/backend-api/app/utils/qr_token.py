@@ -34,7 +34,7 @@ if not QR_JWT_SECRET:
 QR_TOKEN_TTL_SECONDS: int = int(os.getenv("QR_TOKEN_TTL_SECONDS", "10"))
 
 
-def create_qr_token(course_id: str) -> str:
+def create_qr_token(course_id: str, teacher_id: str, session_id: str) -> str:
     """
     Build a signed JWT that will be rendered as a QR code.
 
@@ -55,6 +55,8 @@ def create_qr_token(course_id: str) -> str:
 
     payload = {
         "course_id": course_id,
+        "teacher_id": teacher_id,
+        "session_id": session_id,
         "timestamp": now_ms,  # UNIX ms — spec requirement
         "nonce": secrets.token_hex(32),  # 256-bit random
         "iat": now_s,
@@ -80,7 +82,15 @@ def decode_qr_token(token: str) -> dict:
         QR_JWT_SECRET,
         algorithms=[QR_JWT_ALGORITHM],
         options={
-            "require": ["course_id", "timestamp", "nonce", "exp", "iat"],
+            "require": [
+                "course_id",
+                "teacher_id",
+                "session_id",
+                "timestamp",
+                "nonce",
+                "exp",
+                "iat",
+            ],
         },
     )
     return payload

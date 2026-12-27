@@ -97,21 +97,8 @@ export default function MarkWithQR() {
         // Stop scanning immediately
         setShowScanner(false);
         
-        let qrData;
-        try {
-            qrData = JSON.parse(decodedText);
-            // Basic validation of QR structure
-            if (!qrData.subjectId || !qrData.date || !qrData.sessionId || !qrData.token) {
-                 setStatus("error");
-                 setErrorMsg("Invalid QR code format.");
-                 return;
-            }
-        } catch {
-            setStatus("error");
-            setErrorMsg("Failed to parse QR code.");
-            return;
-        }
-
+        // Keep the signed text opaque. Only the server interprets its claims.
+        const qrData = decodedText;
         setStatus("submitting");
 
         // Use the location we hopefully already have, or get it again
@@ -170,36 +157,17 @@ export default function MarkWithQR() {
 
         setStatus("submitting");
         try {
-            const payload = {
-                subjectId: qrData.subjectId,
-                date: qrData.date,
-                sessionId: qrData.sessionId,
-                token: qrData.token,
-                latitude: lat,
-                longitude: lng,
-                webauthn_credential: webauthnCredential ? webauthnCredential : null
-            };
-
-            // Use the correct endpoint path - previous code used /api/attendance/mark-qr
-            // Check if existing api client has base url. 
-            // api is axiosClient.js. Usually has baseURL.
-            // If code used "/api/attendance/mark-qr", it implies baseURL might not include /api prefix or it's duplicated?
-            // Let's assume standard axios client usage. The previous code had "/api/attendance/mark-qr".
-            // Let's respect that.
-            const response = await api.post("/attendance/mark-qr", payload);
-
-            if (response.data.status === "success") {
-                 setStatus("success");
-            } else if (response.data.proxy_suspected) {
-                setStatus("proxy");
-            } else {
-                 setStatus("success");
-            }
+            const { data } = await api.post("/attendance/qr-mark", {
+                qr_token: qrData,
+                location: { lat, lng },
+                webauthn_credential: webauthnCredential,
+            });
+            setStatus(data.proxy_suspected ? "proxy" : "success");
             sessionStorage.removeItem("deviceBindingRequired");
         } catch (error) {
             // Check if it's a device binding error
             if (error.response?.status === 403 && 
-                error.response?.data?.detail?.includes("New device detected")) {
+                String(error.response?.data?.detail).includes("New device detected")) {
                 // Store pending attendance data  
                 // We need to store qrData, lat, lng to retry.
                 // But submitAttendance expects them. 
@@ -213,11 +181,12 @@ export default function MarkWithQR() {
                 // Show device binding modal
                 setShowDeviceBindingModal(true);
                 setStatus("idle");
-            } else if (error.response?.status === 409) {
+            } else if (error.response?.status === 409 && error.response.data?.detail === "Attendance already marked for today") {
                 setStatus("already-marked");
             } else {
                 setStatus("error");
-                setErrorMsg(error.response?.data?.detail || "An error occurred while submitting attendance.");
+                const detail = error.response?.data?.detail;
+                setErrorMsg(typeof detail === "string" ? detail : "Unable to mark attendance. Scan a fresh code.");
             }
         }
     };

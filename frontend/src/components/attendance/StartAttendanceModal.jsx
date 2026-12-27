@@ -1,18 +1,29 @@
 import React, { useState } from "react";
-// import RotatingQR from "./RotatingQR";
+import api from "../../api/axiosClient";
 import LiveAttendanceModal from "./LiveAttendanceModal";
 import { X, MapPin, Loader2 } from "lucide-react";
 import PropTypes from 'prop-types';
 import toast from 'react-hot-toast';
 
-export default function StartAttendanceModal({ sessionId, subjectId, onClose }) {
-  const [showQR, setShowQR] = useState(false);
+export default function StartAttendanceModal({ subjectId, onClose }) {
+  const [sessionId, setSessionId] = useState(null);
   const [loadingLocation, setLoadingLocation] = useState(false);
   const [teacherLocation, setTeacherLocation] = useState(null);
   const [locationError, setLocationError] = useState(null);
   
-  // Use the provided sessionId or generate a fallback (using useState to ensure purity)
-  const [actualSessionId] = useState(() => sessionId || "session-" + Date.now());
+  const start = async (coords) => {
+    setLoadingLocation(true);
+    try {
+      const location = coords ? { lat: coords.latitude, lng: coords.longitude } : null;
+      const { data } = await api.post("/qr/sessions", { course_id: subjectId, location });
+      setTeacherLocation(coords);
+      setSessionId(data.session_id);
+    } catch {
+      toast.error("Unable to start QR attendance. Check the selected subject.");
+    } finally {
+      setLoadingLocation(false);
+    }
+  };
 
   const handleStartSession = () => {
     if (!navigator.geolocation) {
@@ -26,14 +37,7 @@ export default function StartAttendanceModal({ sessionId, subjectId, onClose }) 
     setLocationError(null);
     
     navigator.geolocation.getCurrentPosition(
-        (position) => {
-            setTeacherLocation({
-                latitude: position.coords.latitude,
-                longitude: position.coords.longitude
-            });
-            setLoadingLocation(false);
-            setShowQR(true);
-        },
+        (position) => start(position.coords),
         (error) => {
             console.error("Location error:", error);
             let msg = "Could not get location. ";
@@ -44,14 +48,7 @@ export default function StartAttendanceModal({ sessionId, subjectId, onClose }) 
             // Fallback to low accuracy if high accuracy times out
             if (error.code === error.TIMEOUT) {
                 navigator.geolocation.getCurrentPosition(
-                    (pos) => {
-                        setTeacherLocation({
-                            latitude: pos.coords.latitude,
-                            longitude: pos.coords.longitude
-                        });
-                        setLoadingLocation(false);
-                        setShowQR(true);
-                    },
+                    (pos) => start(pos.coords),
                     () => {
                         toast.error(msg);
                         setLoadingLocation(false);
@@ -72,14 +69,14 @@ export default function StartAttendanceModal({ sessionId, subjectId, onClose }) 
   
   const handleSkipLocation = () => {
       if (confirm("Without location, proxy detection will be disabled. Are you sure?")) {
-          setShowQR(true);
+          start(null);
       }
   };
 
-  if (showQR) {
+  if (sessionId) {
     return (
       <LiveAttendanceModal 
-        sessionId={actualSessionId} 
+        sessionId={sessionId}
         subjectId={subjectId} 
         onClose={onClose}
         initialLocation={teacherLocation} 
@@ -134,6 +131,7 @@ export default function StartAttendanceModal({ sessionId, subjectId, onClose }) 
           
           {locationError && (
               <button 
+                disabled={loadingLocation}
                 onClick={handleSkipLocation}
                 className="text-sm text-[var(--text-body)]/60 hover:text-[var(--text-body)] underline text-center pb-2"
               >
@@ -153,7 +151,6 @@ function StartAttendanceModalIconError() {
 }
 
 StartAttendanceModal.propTypes = {
-  sessionId: PropTypes.string,
   subjectId: PropTypes.string,
   onClose: PropTypes.func.isRequired,
 };

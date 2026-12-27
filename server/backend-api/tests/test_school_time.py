@@ -9,6 +9,7 @@ from bson import ObjectId
 
 from app.api.routes import analytics, attendance, teacher_settings
 from app.schemas.attendance import QRAttendanceRequest
+from app.utils.qr_token import create_qr_token
 from app.services import attendance_socket_service as sockets
 from app.utils.school_time import school_now, school_today
 
@@ -96,31 +97,31 @@ async def test_qr_attendance_is_saved_under_the_school_date():
     db = MagicMock()
     db.users.find_one = AsyncMock(return_value={"_id": STUDENT})
     db.students.find_one = AsyncMock(return_value=None)
-    # The first lookup finds the subject, the second finds no earlier attendance
-    db.subjects.find_one = AsyncMock(side_effect=[{"_id": SUBJECT}, None])
+    db.subjects.find_one = AsyncMock(return_value={"_id": SUBJECT, "qr_session": {}})
     db.subjects.update_one = AsyncMock(return_value=SimpleNamespace(modified_count=1))
     log = AsyncMock()
     payload = QRAttendanceRequest(
         subjectId=str(SUBJECT),
         date=datetime.now(timezone.utc).isoformat(),
         sessionId="session",
-        token="token",
+        token=create_qr_token(str(SUBJECT), str(TEACHER), "session"),
         latitude=0,
         longitude=0,
     )
     with (
         patch.object(attendance, "db", db),
         patch.object(attendance, "log_grouped_attendance", log),
+        patch.object(attendance, "consume_nonce", AsyncMock(return_value=True)),
         patch.object(attendance, "sio", MagicMock(emit=AsyncMock())),
     ):
         await attendance.mark_attendance_qr.__wrapped__(
             payload, MagicMock(), MagicMock(), {"id": str(STUDENT), "role": "student"}
         )
 
-    already_marked = db.subjects.find_one.await_args.args[0]["students"]["$elemMatch"]
-    assert already_marked["attendance.lastMarkedAt"] == SCHOOL_DATE
+    already_marked = db.subjects.update_one.await_args.args[0]["students"]["$elemMatch"]
+    assert already_marked["attendance.lastMarkedAt"] == {"$ne": SCHOOL_DATE}
     update = db.subjects.update_one.await_args.args[1]
-    assert update["$set"]["students.$.attendance.lastMarkedAt"] == SCHOOL_DATE
+    assert update["$set"]["students.$[scan].attendance.lastMarkedAt"] == SCHOOL_DATE
     assert log.await_args.kwargs["date_str"] == SCHOOL_DATE
 
 
@@ -139,9 +140,7 @@ async def test_dashboard_reads_the_school_date_and_week():
     assert yesterday[3] == {"$match": {"daily_entries.k": {"$in": ["2026-01-04"]}}}
     # Monday at the school starts a new week, although it is still Sunday in UTC
     assert week[3] == {"$match": {"daily_entries.k": {"$in": [SCHOOL_DATE]}}}
-    assert previous_week[3] == {
-        "$match": {"daily_entries.k": {"$in": ["2025-12-29"]}}
-    }
+    assert previous_week[3] == {"$match": {"daily_entries.k": {"$in": ["2025-12-29"]}}}
 
 
 @pytest.mark.asyncio

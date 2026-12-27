@@ -1,9 +1,13 @@
 import logging
 import time
-from datetime import datetime
 from typing import Dict, List, Any
 
 import socketio
+from fastapi import HTTPException
+from fastapi.security import HTTPAuthorizationCredentials
+
+from app.api.deps import get_current_teacher
+from app.services.qr_service import active
 from bson import ObjectId
 from bson import errors as bson_errors
 from pymongo import UpdateOne
@@ -12,7 +16,6 @@ from app.core.config import ORIGINS, ML_CONFIDENT_THRESHOLD, ML_UNCERTAIN_THRESH
 from app.db.mongo import db
 from app.services.attendance import log_grouped_attendance
 from app.services.attendance_daily import save_daily_summary
-from app.utils.geo import calculate_distance
 from app.utils.jwt_token import decode_jwt
 from app.utils.school_time import school_today
 
@@ -55,121 +58,29 @@ async def disconnect(sid):
 
 @sio.on("join_session")
 async def handle_join_session(sid, data):
-    """
-    Teacher joins a session room.
-    Data: { sessionId, subjectId, latitude, longitude }
-    """
+    """Only the session owner may receive student scan details."""
+    if not isinstance(data, dict):
+        return
     session_id = data.get("sessionId")
     subject_id = data.get("subjectId")
-
-    if not session_id:
+    token = data.get("token")
+    if not all(isinstance(v, str) and v for v in (session_id, subject_id, token)):
         return
-
-    # Join room
+    try:
+        teacher = await get_current_teacher(
+            HTTPAuthorizationCredentials(scheme="Bearer", credentials=token)
+        )
+        query = active(subject_id, teacher["id"], session_id)
+    except HTTPException:
+        return
+    if not await db.subjects.find_one(query, {"_id": 1}):
+        return
     await sio.enter_room(sid, session_id)
-
-    # Store teacher location and subject mapping
-    if "latitude" in data and "longitude" in data:
-        session_locations[session_id] = {
-            "lat": float(data["latitude"]),
-            "lon": float(data["longitude"]),
-            "subjectId": subject_id,
-        }
-    elif subject_id:
-        session_locations[session_id] = {
-            "lat": 0.0,
-            "lon": 0.0,
-            "subjectId": subject_id,
-        }
-
-    # Initialize buffer for this session if not exists
-    if session_id not in active_sessions:
-        active_sessions[session_id] = []
-
-    logger.info(f"Teacher {sid} joined session {session_id} for subject {subject_id}")
     await sio.emit("session_joined", {"sessionId": session_id}, room=sid)
 
 
-@sio.on("student_scan")
-async def handle_scan_qr(sid, data):
-    """
-    Student scans QR code.
-    Data: { sessionId, studentId, latitude, longitude, timestamp }
-    """
-    session_id = data.get("sessionId")
-    student_id = data.get("studentId")
-    lat = data.get("latitude")
-    lon = data.get("longitude")
-    timestamp = data.get("timestamp", datetime.utcnow().isoformat())
-
-    if not session_id or not student_id:
-        await sio.emit("scan_error", {"message": "Invalid data"}, room=sid)
-        return
-
-    # Get session info
-    session_info = session_locations.get(session_id)
-    teacher_lat = session_info.get("lat") if session_info else 0
-    teacher_lon = session_info.get("lon") if session_info else 0
-    subject_id = session_info.get("subjectId") if session_info else None
-
-    if not subject_id:
-        # If subjectId is missing we can't persist, but we can still emit.
-        pass
-
-    # 1. Proxy Calculation
-    is_proxy = False
-    proxy_distance = 0
-
-    teacher_loc = session_locations.get(session_id)
-    if teacher_loc and lat and lon:
-        try:
-            # Using standard util
-            teacher_lat = teacher_loc["lat"]
-            teacher_lon = teacher_loc["lon"]
-
-            # Use utility function
-            proxy_distance = calculate_distance(
-                float(lat), float(lon), teacher_lat, teacher_lon
-            )
-
-            if proxy_distance > 50:
-                is_proxy = True
-        except Exception as e:
-            logger.error(f"Error calculating distance: {e}")
-
-    # 2. Deduplication (Simple check in current buffer)
-    already_scanned = any(
-        s["studentId"] == student_id for s in active_sessions.get(session_id, [])
-    )
-
-    scan_status = "Proxy" if is_proxy else "Present"
-    if already_scanned:
-        scan_status = "Duplicate"
-
-    scan_data = {
-        "studentId": student_id,
-        "timestamp": timestamp,
-        "location": {"lat": lat, "lon": lon},
-        "status": scan_status,
-        "distance": proxy_distance,
-        "isProxy": is_proxy,
-        "subjectId": subject_id,  # Needed for persistence
-    }
-
-    # 3. Add to Buffer
-    if session_id not in active_sessions:
-        active_sessions[session_id] = []
-
-    if not already_scanned:
-        active_sessions[session_id].append(scan_data)
-
-    # 4. Emit event to room (Teacher receives this)
-    await sio.emit("student_scanned", scan_data, room=session_id)
-
-    # Acknowledge to student
-    await sio.emit("scan_ack", {"status": "recorded", "isProxy": is_proxy}, room=sid)
-
-
+# Scans are accepted only over authenticated HTTP. Socket.IO broadcasts
+# confirmed results to the teacher and must never queue client-supplied marks.
 @sio.on("process_frame")
 async def handle_process_frame(sid, data):
     """
@@ -413,14 +324,10 @@ async def handle_process_frame(sid, data):
 
 @sio.on("end_session")
 async def handle_end_session(sid, data):
-    """
-    Teacher ends an attendance session.
-    Data: { sessionId }
-    """
-    session_id = data.get("sessionId")
-    if session_id:
-        logger.info(f"end_session requested for {session_id} by {sid}")
-        await stop_and_save_session(session_id)
+    """Leave notifications. Only the authenticated HTTP endpoint ends the session."""
+    session_id = data.get("sessionId") if isinstance(data, dict) else None
+    if isinstance(session_id, str) and session_id:
+        await sio.leave_room(sid, session_id)
 
 
 async def flush_attendance_data():

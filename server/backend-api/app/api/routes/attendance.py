@@ -1,5 +1,4 @@
 import base64
-import base64
 import logging
 import time
 from typing import Dict
@@ -32,6 +31,9 @@ from app.services.ml_client import ml_client
 from app.schemas.attendance import AttendanceConfirm
 from app.utils.geo import calculate_distance
 from app.schemas.attendance import QRAttendanceRequest
+from app.schemas.qr import QRMarkAttendanceRequest
+from app.services.qr_service import active, verified_claims
+from app.db.nonce_store import consume_nonce
 from app.core.security import get_current_user
 from app.utils.jwt_token import decode_jwt
 from app.utils.school_time import school_today
@@ -105,7 +107,7 @@ async def websocket_endpoint(
     try:
         while True:
             # 2. Receive JSON command
-            # Expected format: {"command": "process_frame", "image": "base64...", "subject_id": "..."}
+            # Expect a process_frame command with an image and subject_id.
             data = await websocket.receive_json()
             command = data.get("command")
 
@@ -119,9 +121,7 @@ async def websocket_endpoint(
                 if current_time - last_process_time < min_process_interval:
                     # Drop frame if sending too fast
                     # Send completion so client clears in-flight flag
-                    await websocket.send_json(
-                        {"type": "complete", "status": "ignored"}
-                    )
+                    await websocket.send_json({"type": "complete", "status": "ignored"})
                     continue
                 last_process_time = current_time
 
@@ -204,7 +204,9 @@ async def websocket_endpoint(
                         "professor_ids", []
                     ):
                         logger.warning(
-                            f"Subject mismatch for user {user_id}. Subject: {subject_id}"
+                            "Subject mismatch for user %s. Subject: %s",
+                            user_id,
+                            subject_id,
                         )
                         await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
                         return
@@ -422,32 +424,53 @@ async def mark_attendance_qr(
     response: Response,
     current_user: dict = Depends(get_current_user),
 ):
-    """
-    Mark attendance via QR code with geofencing check and date validation.
+    """Legacy clients must also present a valid signed session token."""
+    from datetime import datetime, timezone
 
-    Validates:
-    - subjectId exists
-    - date is today (prevents scanning old screenshots)
-    - token is valid
-    - student location within allowed radius
-
-    Updates:
-    - subjects.students.attendance array (adds attendance record)
-    - subjects.students.present_count (increments counter)
-    """
     if current_user["role"] != "student":
-        raise HTTPException(status_code=403, detail="Only students can mark attendance")
-
-    # Fetch full user document for biometrics
+        raise HTTPException(403, "Only students can mark attendance")
+    if not ObjectId.is_valid(payload.subjectId):
+        raise HTTPException(400, "Invalid subject ID")
     try:
-        user_id = ObjectId(current_user["id"])
-        user_doc = await db.users.find_one({"_id": user_id})
-        if not user_doc:
-            raise HTTPException(status_code=404, detail="Student not found")
-    except Exception:
-        raise HTTPException(status_code=400, detail="Invalid user ID")
+        day = datetime.fromisoformat(payload.date.replace("Z", "+00:00")).date()
+    except ValueError:
+        raise HTTPException(400, "Invalid date format")
+    if day != datetime.now(timezone.utc).date():
+        raise HTTPException(400, "Expired Session")
+    scan = QRMarkAttendanceRequest(
+        qr_token=payload.token,
+        location={"lat": payload.latitude, "lng": payload.longitude},
+        webauthn_credential=payload.webauthn_credential,
+    )
+    return await mark_signed_scan(scan, request, current_user, payload)
 
-    # -------------------------------------------------------------------------
+
+async def mark_signed_scan(
+    payload: QRMarkAttendanceRequest, request, current_user, legacy=None
+):
+    from datetime import datetime, timezone
+
+    if current_user["role"] != "student":
+        raise HTTPException(403, "Only students can mark attendance")
+    claims = verified_claims(payload.qr_token)
+    course, teacher, session = (
+        claims[k] for k in ("course_id", "teacher_id", "session_id")
+    )
+    if legacy and (legacy.subjectId != course or legacy.sessionId != session):
+        raise HTTPException(400, "Invalid QR session")
+    if not ObjectId.is_valid(current_user["id"]):
+        raise HTTPException(403, "Invalid student")
+    student_oid = ObjectId(current_user["id"])
+    query = active(course, teacher, session)
+    subject_oid = query["_id"]
+    query["students.student_id"] = student_oid
+    subject = await db.subjects.find_one(query, {"qr_session": 1, "location": 1})
+    if not subject:
+        raise HTTPException(403, "Inactive session or student not enrolled")
+    user_doc = await db.users.find_one({"_id": student_oid, "role": "student"})
+    if not user_doc:
+        raise HTTPException(403, "Student not found")
+
     # WebAuthn Verification
     # -------------------------------------------------------------------------
     if payload.webauthn_credential:
@@ -470,151 +493,80 @@ async def mark_attendance_qr(
         # If user has registered biometrics, they MUST use them.
         raise HTTPException(status_code=400, detail="Biometric authentication required")
 
-    student_oid = user_id
-    subject_id = payload.subjectId
-
-    if not ObjectId.is_valid(subject_id):
-        raise HTTPException(status_code=400, detail="Invalid subject ID")
-
-    subject_oid = ObjectId(subject_id)
-
-    # Validate date is today
-    from datetime import datetime, timezone
-
-    try:
-        qr_date = datetime.fromisoformat(payload.date.replace("Z", "+00:00"))
-        today = datetime.now(timezone.utc).date()
-        qr_day = qr_date.date()
-
-        if qr_day != today:
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    "Expired Session: QR code is not from today. "
-                    "Please scan a fresh QR code."
-                ),
-            )
-    except (ValueError, AttributeError) as e:
-        raise HTTPException(status_code=400, detail=f"Invalid date format: {str(e)}")
-
-    # 1. Fetch Subject & Location
-    subject = await db.subjects.find_one({"_id": subject_oid})
-    if not subject:
-        raise HTTPException(status_code=404, detail="Subject not found")
-
-    # 2. Geofencing Check
-    is_proxy_suspected = False
+    # Only authenticated teacher coordinates or the configured classroom count.
+    config = subject.get("location") or {}
+    origin = subject["qr_session"].get("location") or config
+    lat = origin.get("lat")
+    lng = origin.get("lng", origin.get("lon", origin.get("long")))
     dist = 0.0
-
-    # Try to get live session location first from socket service
-    # This allows for dynamic location updates per session
-    from app.services.attendance_socket_service import session_locations
-
-    session_loc = session_locations.get(payload.sessionId)
-
-    logger.debug("Session id: %s, session_loc: %s", payload.sessionId, session_loc)
-
-    teacher_lat = 0.0
-    teacher_lon = 0.0
-    radius = 50.0  # Default radius
-
-    location_cfg = subject.get("location")
-    if location_cfg:
-        radius = float(location_cfg.get("radius", 50.0))
-
-    if session_loc and "lat" in session_loc and "lon" in session_loc:
-        teacher_lat = float(session_loc["lat"])
-        teacher_lon = float(session_loc["lon"])
-        # If static location has radius configured, use it, else default 50
-    elif location_cfg:
-        # Fallback to static subject location
-        teacher_lat = float(location_cfg.get("lat", 0.0))
-        # Note: field name inconsistency possible: 'long' vs 'lon' vs 'lng'
-        teacher_lon = float(
-            location_cfg.get("long")
-            or location_cfg.get("lon")
-            or location_cfg.get("lng")
-            or 0.0
-        )
-
-    logger.debug(
-        "teacher_lat=%s, teacher_lon=%s, student_lat=%s, student_lon=%s",
-        teacher_lat,
-        teacher_lon,
-        payload.latitude,
-        payload.longitude,
-    )
-
-    if teacher_lat != 0.0 and teacher_lon != 0.0:
+    if lat is not None and lng is not None:
         dist = calculate_distance(
-            teacher_lat, teacher_lon, payload.latitude, payload.longitude
+            float(lat), float(lng), payload.location.lat, payload.location.lng
         )
-        logger.debug("Calculated distance=%s, radius=%s", dist, radius)
+    is_proxy_suspected = dist > float(config.get("radius", 50))
 
-        if dist > radius:
-            is_proxy_suspected = True
-            logger.debug("Proxy suspected for session %s", payload.sessionId)
-    else:
-        logger.debug("Skipping distance calculation: teacher location is 0.0")
-
-    # 3. Mark Attendance (Update Subject)
-    today = school_today().isoformat()
-
-    # Check if student has already marked attendance today for this subject
-    existing_subject = await db.subjects.find_one(
-        {
-            "_id": subject_oid,
-            "students": {
-                "$elemMatch": {
-                    "student_id": student_oid,
-                    "attendance.lastMarkedAt": today,
-                }
+    # One QR serves the whole class. Each student may use its nonce once.
+    # Recheck expiry after WebAuthn and before committing the scan.
+    verified_claims(payload.qr_token)
+    if not await consume_nonce(f"{student_oid}:{claims['nonce']}"):
+        if await db.subjects.find_one(
+            {
+                "_id": subject_oid,
+                "students": {
+                    "$elemMatch": {
+                        "student_id": student_oid,
+                        "attendance.lastMarkedAt": school_today().isoformat(),
+                    }
+                },
             },
-        }
-    )
-
-    if existing_subject:
+            {"_id": 1},
+        ):
+            raise HTTPException(409, "Attendance already marked for today")
         raise HTTPException(
-            status_code=409, detail="Attendance already marked for today"
+            400, "Scan already submitted. Check attendance before retrying."
         )
 
-    # Update the student's attendance in the subject document
-    # 1. Push attendance record to the attendance array
-    # 2. Increment present counter
-    # 3. Update lastMarkedAt
-    # Note: attendanceRecords array will grow over time. For production use,
-    # consider archiving old records or using a separate collection for
-    # historical data to avoid hitting MongoDB's 16MB document size limit.
+    today = school_today().isoformat()
+    attendance_id = str(ObjectId())
     attendance_record = {
         "date": today,
+        "attendance_id": attendance_id,
+        "sessionId": session,
         "status": "Proxy" if is_proxy_suspected else "Present",
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "method": "qr",
     }
 
     update_query = {
-        "$push": {"students.$.attendanceRecords": attendance_record},
+        "$push": {"students.$[scan].attendanceRecords": attendance_record},
         "$inc": {
-            "students.$.attendance.total": 1,
+            "students.$[scan].attendance.total": 1,
         },
-        "$set": {"students.$.attendance.lastMarkedAt": today},
+        "$set": {"students.$[scan].attendance.lastMarkedAt": today},
     }
 
     if not is_proxy_suspected:
-        update_query["$inc"]["students.$.attendance.present"] = 1
+        update_query["$inc"]["students.$[scan].attendance.present"] = 1
     else:
-        update_query["$inc"]["students.$.attendance.absent"] = 1
+        update_query["$inc"]["students.$[scan].attendance.absent"] = 1
 
+    # Match and increment in one document operation, even across refreshed
+    # tokens. The positional operator must refer to this exact enrolment.
+    guard = active(course, teacher, session)
+    guard["students"] = {
+        "$elemMatch": {
+            "student_id": student_oid,
+            "attendance.lastMarkedAt": {"$ne": today},
+            "attendanceRecords.date": {"$ne": today},
+        }
+    }
     result = await db.subjects.update_one(
-        {"_id": subject_oid, "students.student_id": student_oid},
-        update_query,
+        guard, update_query, array_filters=[{"scan.student_id": student_oid}]
     )
-
-    if result.modified_count == 0:
-        raise HTTPException(
-            status_code=404,
-            detail="Student not enrolled in this subject or already marked",
-        )
+    if not result.modified_count:
+        if not await db.subjects.find_one(query, {"_id": 1}):
+            raise HTTPException(403, "Inactive session or student not enrolled")
+        raise HTTPException(409, "Attendance already marked for today")
 
     # 4. Save audit record including is_proxy_suspected
     # Use a dedicated attendance_logs collection to store audit events,
@@ -631,10 +583,10 @@ async def mark_attendance_qr(
                 "studentId": student_oid,
                 "scanTime": timestamp_iso,
                 "method": "qr",
-                "sessionId": payload.sessionId,
-                "token": payload.token,
-                "latitude": payload.latitude,
-                "longitude": payload.longitude,
+                "sessionId": session,
+                "attendance_id": attendance_id,
+                "latitude": payload.location.lat,
+                "longitude": payload.location.lng,
                 "distance": dist,
                 "isProxy": is_proxy_suspected,
             }
@@ -650,6 +602,7 @@ async def mark_attendance_qr(
     await sio.emit(
         "student_scanned",
         {
+            "sessionId": session,
             "student": {
                 "name": student_name,
                 "roll": student_roll,
@@ -657,17 +610,20 @@ async def mark_attendance_qr(
             },
             "timestamp": timestamp_iso,
             "location": {
-                "lat": payload.latitude,
-                "lon": payload.longitude,
+                "lat": payload.location.lat,
+                "lon": payload.location.lng,
             },
             "is_proxy_suspected": is_proxy_suspected,
             "distance": dist,
         },
-        room=payload.sessionId,
+        room=session,
     )
 
     return {
-        "message": "Attendance marked successfully",
+        "attendance_id": attendance_id,
+        "course_id": course,
+        "student_id": str(student_oid),
+        "message": "Attendance recorded",
         "proxy_suspected": is_proxy_suspected,
         "distance": dist,
     }
